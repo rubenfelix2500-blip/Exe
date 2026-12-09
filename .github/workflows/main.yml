@@ -1,0 +1,100 @@
+name: Build
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      alvo:
+        description: "O que gerar"
+        type: choice
+        options: [apk, exe, ambos]
+        default: apk
+jobs:
+  preparar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Abrir o motor e o jogo
+        run: |
+          MOTOR=""; JOGO=""
+          while IFS= read -r Z; do
+            L=$(unzip -Z1 "$Z")
+            if grep -q 'scripts/patch-android.js$' <<< "$L"; then MOTOR="$Z"
+            elif grep -qE '(^|/)game\.json$' <<< "$L"; then JOGO="$Z"; fi
+          done < <(ls -1 *.zip | sort -V)
+          if [ -z "$MOTOR" ]; then echo "::error::Falta o zip do motor ou o zip da build na raiz do repositorio"; exit 1; fi
+          echo "Zip principal: $MOTOR"; echo "Zip de jogo separado: ${JOGO:-nenhum}"
+          mkdir -p /tmp/m /tmp/j build
+          unzip -qo "$MOTOR" -d /tmp/m
+          cp -r "$(dirname "$(find /tmp/m -name package.json -not -path '*/node_modules/*' | head -1)")"/. build/
+          if [ -n "$JOGO" ]; then
+            unzip -qo "$JOGO" -d /tmp/j
+            cp -r "$(dirname "$(find /tmp/j -name game.json | head -1)")"/. build/www/
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fonte
+          path: build
+  apk:
+    needs: preparar
+    if: ${{ github.event.inputs.alvo != 'exe' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fonte
+          path: build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Gerar APK
+        working-directory: build
+        run: |
+          npm install
+          npx cap add android
+          npx capacitor-assets generate --android || echo "icones ignorados"
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: build/android/app/build/outputs/apk/debug/*.apk
+  exe:
+    needs: preparar
+    if: ${{ github.event.inputs.alvo != 'apk' }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fonte
+          path: build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Gerar EXE
+        working-directory: build
+        run: |
+          npm install
+          node scripts/make-lods.js || true
+          node scripts/apply-branding.js before || true
+          node scripts/bundle-three.js
+          rm -rf www/motor-src
+          cp -r www desktop/www
+          cd desktop
+          NOME=$(node -e "try{console.log(JSON.parse(require('fs').readFileSync('www/game.json','utf8')).appName||'Jogo')}catch(e){console.log('Jogo')}")
+          node -e "const f='package.json',p=require('./'+f);p.build.productName=process.argv[1];require('fs').writeFileSync(f,JSON.stringify(p))" "$NOME"
+          npm install --save-dev electron@33 electron-builder@25
+          npx electron-builder --win portable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe
+          path: build/desktop/dist/*.exe
+          
